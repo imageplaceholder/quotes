@@ -3,49 +3,134 @@ name: Take a Screenshot
 on:
   workflow_dispatch:
     inputs:
-      Files:
-         description: 'URL(s) or File(s) to take screenshot of (seperate by comma):'
-         required: true
-         default: "html/quote.html,"
+      tags:
+        description: "Optional comma-separated tags to regenerate (leave blank for all 43 tags)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Generate and validate in a temporary directory without committing or pushing"
+        required: false
+        default: false
+        type: boolean
   schedule:
-    - cron: "59 23, * * *"
+    - cron: "59 23 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/**"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: quotes-generator-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   Screenshotter:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out this repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 0 
+          fetch-depth: 1
+
       - name: Set up Python
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
-      - name: Installed package list
-        run: apt list --installed
-      - name: Install all necessary packages
-        run: pip install html2image requests 
-        # pygal jinja2 pipreqs
-      - name: Run the quote generator
-        working-directory: ./
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: ".github/workflows/requirements.txt"
+
+      - name: Install dependencies
         run: |
-         python .github/workflows/generator.py
-   #    python .github/workflows/random2.py
-        continue-on-error: true
+          python -m pip install --upgrade pip
+          pip install -r .github/workflows/requirements.txt pytest PyYAML
+
+      - name: Run automated tests
+        run: pytest -q -p no:cacheprovider .github/workflows/tests
+
+      - name: Run the quote generator
+        env:
+          INPUT_TAGS: ${{ inputs.tags }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(python .github/workflows/generator.py)
+          if [ -n "$INPUT_TAGS" ]; then
+            args+=(--tags "$INPUT_TAGS")
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          "${args[@]}"
+
+      - name: Validate generated outputs
+        if: ${{ inputs.dry_run != true }}
+        run: python .github/workflows/generator.py --validate-only
+
       - name: Commit and Push
+        if: ${{ inputs.dry_run != true }}
         id: updateQuotes
         run: |
-         git config --global user.name "github-actions[bot]"
-         git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-         git add -A
-         git commit -m "Image updated"
-         git push
-        continue-on-error: true
-      - name: Check on failures
-        if: steps.updateQuotes.outcome != 'success'
-        uses: JasonEtco/create-an-issue@v2
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Stage only expected generated artifacts (the 43 tag PNGs and data.json)
+          mapfile -t generated_files < <(
+            python -c '
+          import sys
+          sys.path.insert(0, ".github/workflows")
+          from generator import TAGS
+          for t in TAGS:
+              print(f"{t}.png")
+          print("data.json")
+          '
+          )
+          git add -- "${generated_files[@]}"
+
+          if git diff --cached --quiet; then
+            echo "No quote image changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Image updated"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${GITHUB_REF_NAME:-main}"; then
+              echo "Pushed quote updates on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Push failed on attempt ${attempt}; rebasing and retrying..."
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME:-main}"
+            sleep $((attempt * 2))
+          done
+
+          echo "Failed to push after 3 attempts." >&2
+          exit 1
+
+      - name: Report failure via GitHub Issue
+        if: failure()
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          filename: .github/workflows/workflow_failed_template.md
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          TITLE_PREFIX="Workflow Failed:"
+          EXISTING=$(gh issue list --state open --search "\"${TITLE_PREFIX}\" in:title" --json number --jq '.[0].number // empty' 2>/dev/null)
+          BODY="Hey @MarketingPip, the automated quote generator workflow failed.
+
+          - Run: ${RUN_URL}
+          - Event: ${{ github.event_name }}
+          - Ref: ${{ github.ref }}"
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY" || echo "Warning: could not comment on issue #${EXISTING}"
+          else
+            TODAY=$(date -u +"%Y-%m-%d")
+            gh issue create --title "${TITLE_PREFIX} ${TODAY}" --body "$BODY" || echo "Warning: could not create failure issue"
+          fi
+          exit 0
